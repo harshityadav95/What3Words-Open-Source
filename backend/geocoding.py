@@ -1,8 +1,6 @@
 import math
-from typing import Tuple, List
+from typing import Tuple, List, Set, Optional
 import os
-
-from typing import Set
 INDIA_ONLY = os.getenv("INDIA_ONLY_WORDS", "").lower() in ("1", "true", "yes", "on")
 
 # Cache for different modes
@@ -331,6 +329,65 @@ def lat_lng_to_words(lat: float, lng: float, mode: str = "global") -> Tuple[str,
 
     return selected
 
+MAJOR_CITIES = [
+    {"name": "London", "lat": 51.5074, "lng": -0.1278, "country": "GB"},
+    {"name": "New York", "lat": 40.7128, "lng": -74.0060, "country": "US"},
+    {"name": "New Delhi", "lat": 28.6139, "lng": 77.2090, "country": "IN"},
+    {"name": "Mumbai", "lat": 19.0760, "lng": 72.8777, "country": "IN"},
+    {"name": "Bengaluru", "lat": 12.9716, "lng": 77.5946, "country": "IN"},
+    {"name": "Tokyo", "lat": 35.6762, "lng": 139.6503, "country": "JP"},
+    {"name": "Paris", "lat": 48.8566, "lng": 2.3522, "country": "FR"},
+    {"name": "Sydney", "lat": -33.8688, "lng": 151.2093, "country": "AU"},
+    {"name": "São Paulo", "lat": -23.5505, "lng": -46.6333, "country": "BR"},
+    {"name": "Cairo", "lat": 30.0444, "lng": 31.2357, "country": "EG"},
+]
+
+def get_nearest_place_and_country(lat: float, lng: float, mode: str = "global") -> Tuple[str, str]:
+    """Find the nearest city and country code from coordinates."""
+    if mode == "india":
+        default_country = "IN"
+    else:
+        # Basic bounds check for countries
+        if 8.0 <= lat <= 38.0 and 68.0 <= lng <= 98.0:
+            default_country = "IN"
+        elif 49.0 <= lat <= 59.0 and -8.0 <= lng <= 2.0:
+            default_country = "GB"
+        else:
+            default_country = "US"
+
+    closest_city = "Unknown location"
+    closest_country = default_country
+    min_dist = float("inf")
+
+    for city in MAJOR_CITIES:
+        dist = haversine_distance(lat, lng, city["lat"], city["lng"])
+        if dist < min_dist:
+            min_dist = dist
+            closest_city = city["name"]
+            closest_country = city["country"]
+
+    if min_dist > 500:
+        return f"near {closest_city}", closest_country
+    return closest_city, closest_country
+
+def get_grid_cell_bounds(lat: float, lng: float) -> dict:
+    """Calculate the southwest and northeast coordinates of the snapped grid square."""
+    lat_grid = int((lat + 90) / 180 * LATITUDE_CELLS)
+    lng_grid = int((lng + 180) / 360 * LONGITUDE_CELLS)
+
+    lat_grid = max(0, min(lat_grid, LATITUDE_CELLS - 1))
+    lng_grid = max(0, min(lng_grid, LONGITUDE_CELLS - 1))
+
+    lat_min = (lat_grid / LATITUDE_CELLS) * 180 - 90
+    lat_max = ((lat_grid + 1) / LATITUDE_CELLS) * 180 - 90
+    lng_min = (lng_grid / LONGITUDE_CELLS) * 360 - 180
+    lng_max = ((lng_grid + 1) / LONGITUDE_CELLS) * 360 - 180
+
+    return {
+        "southwest": {"lat": lat_min, "lng": lng_min},
+        "northeast": {"lat": lat_max, "lng": lng_max}
+    }
+
 def words_to_lat_lng(word1: str, word2: str, word3: str, mode: str = "global") -> Tuple[float, float]:
     """Convert three unique words back to latitude and longitude."""
     word1, word2, word3 = word1.lower(), word2.lower(), word3.lower()
@@ -367,6 +424,8 @@ def words_to_lat_lng(word1: str, word2: str, word3: str, mode: str = "global") -
         c -= 1
 
     grid_index = a * p_base2 + b * (word_count - 2) + c
+    if grid_index >= TOTAL_GRID_SQUARES:
+        raise ValueError("Invalid 3-word address")
 
     lat_grid = grid_index // LONGITUDE_CELLS
     lng_grid = grid_index % LONGITUDE_CELLS
@@ -380,6 +439,246 @@ def words_to_lat_lng(word1: str, word2: str, word3: str, mode: str = "global") -
 
     return max(-90, min(90, lat)), max(-180, min(180, lng))
 
+import bisect
+
+def levenshtein_distance(s1: str, s2: str) -> int:
+    if len(s1) < len(s2):
+        return levenshtein_distance(s2, s1)
+    if len(s2) == 0:
+        return len(s1)
+
+    previous_row = range(len(s2) + 1)
+    for i, c1 in enumerate(s1):
+        current_row = [i + 1]
+        for j, c2 in enumerate(s2):
+            insertions = previous_row[j + 1] + 1
+            deletions = current_row[j] + 1
+            substitutions = previous_row[j] + (c1 != c2)
+            current_row.append(min(insertions, deletions, substitutions))
+        previous_row = current_row
+
+    return previous_row[-1]
+
+def find_prefix_matches(prefix: str, word_list: List[str], limit: int = 10) -> List[str]:
+    if not prefix:
+        return []
+    idx = bisect.bisect_left(word_list, prefix)
+    matches = []
+    for i in range(idx, len(word_list)):
+        w = word_list[i]
+        if w.startswith(prefix):
+            matches.append(w)
+            if len(matches) >= limit:
+                break
+        else:
+            break
+    return matches
+
+def find_closest_words(word: str, word_list: List[str], limit: int = 3) -> List[str]:
+    if word in word_list:
+        return [word]
+    
+    candidates = []
+    for w in word_list:
+        if abs(len(w) - len(word)) <= 2:
+            d = levenshtein_distance(word, w)
+            if d <= 2:
+                candidates.append((d, w))
+    
+    if not candidates:
+        for w in word_list:
+            if abs(len(w) - len(word)) <= 3:
+                d = levenshtein_distance(word, w)
+                if d <= 3:
+                    candidates.append((d, w))
+                    
+    candidates.sort()
+    return [w for _, w in candidates[:limit]]
+
+def haversine_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    R = 6371.0088  # Earth radius in km
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlng / 2) ** 2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return R * c
+
+def complete_from_word1(w1: str, focus_lat: float, focus_lng: float, mode: str) -> Tuple[str, str, str]:
+    word_list, word_to_index, word_combinations = get_word_data(mode)
+    word_count = len(word_list)
+    p_base2 = (word_count - 1) * (word_count - 2)
+    
+    a = word_to_index[w1]
+    
+    focus_lat_grid = int((focus_lat + 90) / 180 * LATITUDE_CELLS)
+    focus_lng_grid = int((focus_lng + 180) / 360 * LONGITUDE_CELLS)
+    
+    min_lat_grid = (a * p_base2) // LONGITUDE_CELLS
+    max_lat_grid = ((a + 1) * p_base2 - 1) // LONGITUDE_CELLS
+    
+    target_lat_grid = max(min_lat_grid, min(max_lat_grid, focus_lat_grid))
+    target_grid_index = target_lat_grid * LONGITUDE_CELLS + focus_lng_grid
+    target_grid_index = max(a * p_base2, min((a + 1) * p_base2 - 1, target_grid_index))
+    
+    r = target_grid_index % p_base2
+    b = r // (word_count - 2)
+    c = r % (word_count - 2)
+
+    i1 = a
+    i2 = b + (1 if b >= i1 else 0)
+
+    x = c
+    lo = i1 if i1 < i2 else i2
+    hi = i2 if i2 > i1 else i1
+    if x >= lo:
+        x += 1
+    if x >= hi:
+        x += 1
+    i3 = x
+
+    return (word_list[i1], word_list[i2], word_list[i3])
+
+def complete_from_word1_word2(w1: str, w2: str, focus_lat: float, focus_lng: float, mode: str) -> Tuple[str, str, str]:
+    word_list, word_to_index, word_combinations = get_word_data(mode)
+    word_count = len(word_list)
+    p_base2 = (word_count - 1) * (word_count - 2)
+    
+    a = word_to_index[w1]
+    w2_val = word_to_index[w2]
+    b = w2_val - (1 if w2_val > a else 0)
+    
+    focus_lat_grid = int((focus_lat + 90) / 180 * LATITUDE_CELLS)
+    focus_lng_grid = int((focus_lng + 180) / 360 * LONGITUDE_CELLS)
+    
+    target_grid_index = focus_lat_grid * LONGITUDE_CELLS + focus_lng_grid
+    
+    base_index = a * p_base2 + b * (word_count - 2)
+    
+    c_ideal = target_grid_index - base_index
+    c_ideal = max(0, min(word_count - 3, c_ideal))
+    
+    c = c_ideal
+    i1 = a
+    i2 = w2_val
+    
+    x = c
+    lo = i1 if i1 < i2 else i2
+    hi = i2 if i2 > i1 else i1
+    if x >= lo:
+        x += 1
+    if x >= hi:
+        x += 1
+    i3 = x
+    
+    return (word_list[i1], word_list[i2], word_list[i3])
+
+def autosuggest(
+    query: str,
+    focus_lat: Optional[float] = None,
+    focus_lng: Optional[float] = None,
+    mode: str = "global",
+    limit: int = 5
+) -> List[dict]:
+    if focus_lat is None or focus_lng is None:
+        focus_lat, focus_lng = 51.5074, -0.1278
+        
+    query = query.lower().strip()
+    if query.startswith("///"):
+        query = query[3:]
+    query = query.replace("-", ".").replace(" ", ".")
+    parts = [p.strip() for p in query.split(".") if p.strip()]
+    
+    if not parts:
+        return []
+        
+    word_list, word_to_index, word_combinations = get_word_data(mode)
+    
+    suggestions = []
+    
+    if len(parts) == 1:
+        p1 = parts[0]
+        w1_matches = find_prefix_matches(p1, word_list, limit=10)
+        if not w1_matches:
+            w1_matches = find_closest_words(p1, word_list, limit=3)
+            
+        for w1 in w1_matches:
+            try:
+                cand = complete_from_word1(w1, focus_lat, focus_lng, mode)
+                lat, lng = words_to_lat_lng(*cand, mode)
+                dist = haversine_distance(focus_lat, focus_lng, lat, lng)
+                suggestions.append({
+                    "words": ".".join(cand),
+                    "latitude": lat,
+                    "longitude": lng,
+                    "distance_km": dist
+                })
+            except Exception:
+                continue
+                
+    elif len(parts) == 2:
+        p1, p2 = parts[0], parts[1]
+        w1_matches = find_closest_words(p1, word_list, limit=2) if p1 not in word_list else [p1]
+        w2_matches = find_prefix_matches(p2, word_list, limit=5)
+        if not w2_matches:
+            w2_matches = find_closest_words(p2, word_list, limit=2)
+            
+        for w1 in w1_matches:
+            for w2 in w2_matches:
+                if w1 == w2:
+                    continue
+                try:
+                    cand = complete_from_word1_word2(w1, w2, focus_lat, focus_lng, mode)
+                    lat, lng = words_to_lat_lng(*cand, mode)
+                    dist = haversine_distance(focus_lat, focus_lng, lat, lng)
+                    suggestions.append({
+                        "words": ".".join(cand),
+                        "latitude": lat,
+                        "longitude": lng,
+                        "distance_km": dist
+                    })
+                except Exception:
+                    continue
+                    
+    else:
+        p1, p2, p3 = parts[0], parts[1], parts[2]
+        w1_matches = find_closest_words(p1, word_list, limit=2) if p1 not in word_list else [p1]
+        w2_matches = find_closest_words(p2, word_list, limit=2) if p2 not in word_list else [p2]
+        w3_matches = find_prefix_matches(p3, word_list, limit=5)
+        if not w3_matches:
+            w3_matches = find_closest_words(p3, word_list, limit=2)
+            
+        for w1 in w1_matches:
+            for w2 in w2_matches:
+                if w1 == w2:
+                    continue
+                for w3 in w3_matches:
+                    if w3 in (w1, w2):
+                        continue
+                    try:
+                        lat, lng = words_to_lat_lng(w1, w2, w3, mode)
+                        dist = haversine_distance(focus_lat, focus_lng, lat, lng)
+                        suggestions.append({
+                            "words": f"{w1}.{w2}.{w3}",
+                            "latitude": lat,
+                            "longitude": lng,
+                            "distance_km": dist
+                        })
+                    except Exception:
+                        continue
+                        
+    suggestions.sort(key=lambda s: s["distance_km"])
+    
+    seen_words = set()
+    unique_suggestions = []
+    for s in suggestions:
+        if s["words"] not in seen_words:
+            seen_words.add(s["words"])
+            unique_suggestions.append(s)
+            if len(unique_suggestions) >= limit:
+                break
+                
+    return unique_suggestions
+
 if __name__ == "__main__":
     print(f"Word list size: {len(WORD_LIST)}")
     print(f"Word combinations: {WORD_COMBINATIONS}")
@@ -392,3 +691,4 @@ if __name__ == "__main__":
     back_lat, back_lng = words_to_lat_lng(*words)
     print(f"Reverse: {words} -> {back_lat}, {back_lng}")
     print(f"Accuracy: lat={abs(test_lat - back_lat):.6f}, lng={abs(test_lng - back_lng):.6f}")
+
